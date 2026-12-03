@@ -55,6 +55,10 @@ a conta ativa tem o login REVOGADO (hook StopFailure, matcher authentication_fai
    -> avisa que so aquela conta precisa de /login; quando ela fizer, o plugin guarda o login novo e a marca some
 a cada turno (hook Stop), ao abrir ou retomar a sessao, e ao rodar status/guia/ensaio
    -> se o Claude Code renovou o token da conta ativa, o slot guardado dela e atualizado
+uma conta guardada fica sem login (revogada ou vencida): a troca esta DESLIGADA ate o /login nela
+   -> ao abrir a sessao (SessionStart) e a cada mensagem (UserPromptSubmit, no maximo 1x a cada 3h por sessao)
+      aparece "troca-conta DESLIGADA: <conta> precisa de /login", e o mesmo texto vai pro modelo repassar
+   -> some sozinho quando o /login acontece (o proprio aviso sincroniza o slot antes de decidir)
 ```
 
 So marca como revogada com prova: o Claude Code zerou o `refreshToken` do arquivo (a renovacao falhou de fato) ou a
@@ -139,10 +143,10 @@ Cada troca gera um aviso do sistema e uma linha em `~/.claude/contas/trocas.log`
 ## Testes
 
 ```
-npm test                 # unitarios + fluxo + Keychain falso + assistente guiado + troca no aviso de limite (71 testes, rapido)
+npm test                 # unitarios + fluxo + Keychain falso + assistente guiado + troca no aviso de limite + login revogado + troca desligada (rapido)
 npm run validar          # claude plugin validate --strict
 E2E_CLAUDE=<claude.exe> npm run e2e [troca|aviso|ambas]  # limite de verdade, com servidor falso de API
-E2E_CLAUDE=<claude.exe> node tests/e2e/e2e-lembrete.js  # aviso de inicio de sessao, no Claude Code real
+E2E_CLAUDE=<claude.exe> node tests/e2e/e2e-lembrete.js  # aviso de inicio de sessao e de conta sem login, no Claude Code real
 ```
 
 O E2E instala o plugin pelo marketplace num diretorio isolado com espacos no caminho, sobe um servidor falso

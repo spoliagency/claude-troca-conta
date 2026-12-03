@@ -12,7 +12,8 @@
 //   salvar                     guarda a conta logada agora
 //   ensaio                     troca para cada outra conta e volta, conferindo (prova que funciona)
 //   status                     contas guardadas, a ativa e os limites
-//   lembrete                   aviso de inicio de sessao (hook SessionStart), mudo quando esta tudo certo
+//   lembrete [--turno]         aviso de inicio de sessao (hook SessionStart), mudo quando esta tudo certo;
+//                              --turno (hook UserPromptSubmit) so avisa conta sem login, 1x a cada 3h por sessao
 //   trocar [email] [--dry]     troca de conta agora (manual)
 //   trocar --hook              modo hook StopFailure: rate_limit (troca) e authentication_failed (login revogado)
 //   parou                      modo hook Stop: guarda o login renovado e trata o limite AVISADO antes de estourar
@@ -119,7 +120,7 @@ function sincronizar() {
 function contasGuardadas() {
   if (!fs.existsSync(P.dir)) return [];
   return fs.readdirSync(P.dir)
-    .filter((f) => f.endsWith('.json') && !['estado.json', 'config.json', 'sync.json'].includes(f))
+    .filter((f) => f.endsWith('.json') && !['estado.json', 'config.json', 'sync.json', 'lembrete.json'].includes(f))
     .map((f) => { try { return lerJson(path.join(P.dir, f)); } catch { return null; } })
     .filter((s) => s && s.email && s.claudeAiOauth)
     .sort((x, y) => x.email.localeCompare(y.email));
@@ -606,21 +607,66 @@ function ensaio() {
   console.log(`Conta ativa de novo: ${a.email}`);
 }
 
+// Conta guardada sem login (revogada ou vencida) desliga a troca em silencio: a sessao so descobre quando a
+// outra bate o limite e para. Por isso esse caso avisa tambem no meio da sessao (hook UserPromptSubmit), no
+// maximo uma vez a cada LEMBRETE_MS por sessao, e o aviso vai pro modelo repassar, nao so pra linha de sistema.
+const LEMBRETE_MS = Number(process.env.TROCAR_LEMBRETE_MS) || 3 * 36e5;
+const ARQ_LEMBRETE = path.join(P.dir, 'lembrete.json');
+// Sem session_id (entrada estranha) usa uma chave fixa: melhor avisar de 3 em 3h do que a cada mensagem.
+// Leitura-alteracao-gravacao sem trava: duas sessoes juntas podem perder a marca uma da outra e avisar de novo
+// antes das 3h. Aceito: o pior caso e um aviso a mais, nunca um a menos.
+const chaveSessao = (sessao) => sessao || '_sem_sessao';
+function lembreteVencido(sessao, agora) {
+  const v = lerOpcional(ARQ_LEMBRETE)[chaveSessao(sessao)];
+  return !v || agora - v >= LEMBRETE_MS;
+}
+function marcarLembrete(sessao, agora) {
+  sessao = chaveSessao(sessao);
+  const vistos = lerOpcional(ARQ_LEMBRETE);
+  for (const k of Object.keys(vistos)) if (agora - vistos[k] > 864e5) delete vistos[k]; // sessoes de ontem
+  vistos[sessao] = agora;
+  gravar(ARQ_LEMBRETE, vistos);
+}
+
 // Aviso curto no inicio da sessao enquanto o cadastro nao estiver completo. Silencioso quando esta tudo certo
-// e quando algo falha (um lembrete nunca pode atrapalhar a abertura da sessao).
-function lembrete() {
-  try { sincronizar(); } catch { /* idem */ }
+// e quando algo falha (um lembrete nunca pode atrapalhar a abertura da sessao nem o envio de uma mensagem).
+// --turno: modo UserPromptSubmit, so fala de conta sem login (o resto do cadastro fica pro inicio da sessao).
+// --hook: chamado pelo SessionStart (le o session_id da entrada). Rodado a mao, nunca le a entrada (nao trava).
+function lembrete(turno, hook) {
+  const entrada = turno || hook ? lerStdin() : {};
+  const agora = Date.now();
+  // Ja avisou esta sessao dentro do intervalo: sai antes de ler login e contas (isto roda a cada mensagem).
+  if (turno && !lembreteVencido(entrada.session_id, agora)) return;
+  try { sincronizar(); } catch { /* idem */ } // logo depois de um /login a marca de revogada some aqui, sem alarme falso
   try {
-    if (CFG.lembrete === false) return;
     const g = progresso();
     if (g.n === 5 || g.n === 1) return; // pronto, ou sem login legivel (quem usa chave de API nao deve ser incomodado)
+    // So "desligada" quando ha outra conta pra trocar; com 1 conta so, o problema e o cadastro (mensagem de baixo).
+    const semLogin = g.n === 3 && g.vencidas.length > 0 && g.lista.length >= 2;
+    if (turno && !semLogin) return;
+    // "lembrete off" cala o lembrete de cadastro, nao o alarme de troca desligada: mudo e indistinguivel de quebrado.
+    if (!semLogin && CFG.lembrete === false) return;
+
+    const evento = turno ? 'UserPromptSubmit' : 'SessionStart';
+    if (semLogin) {
+      const nomes = g.vencidas.map((s) => s.email).join(', ');
+      const msg = `troca-conta DESLIGADA: ${nomes} precisa de /login (o login foi revogado ou venceu). Ate la, quando a conta ativa bater o limite a sessao para em vez de trocar. Resolve com /login em ${g.vencidas[0].email} (nunca /logout).`;
+      process.stdout.write(JSON.stringify({
+        systemMessage: msg,
+        hookSpecificOutput: { hookEventName: evento, additionalContext: `[troca-conta] Avise a usuaria em uma linha, no inicio da resposta: ${msg}` },
+      }));
+      // Depois de escrever: falha ao gravar a marca so faz o aviso repetir, nunca o cala.
+      // Rodado a mao nao marca: nao e sessao, e a marca "_sem_sessao" calaria o hook de verdade.
+      if (turno || hook) try { marcarLembrete(entrada.session_id, agora); } catch (e) { log(`ERRO gravando lembrete.json: ${e.message}`); }
+      return;
+    }
     const o = {
       2: 'nenhuma conta guardada ainda',
-      3: g.vencidas.length ? `${g.vencidas[0].email} precisa de /login de novo` : 'so 1 conta guardada',
+      3: 'so 1 conta guardada',
       4: 'a troca ainda nao foi testada',
     }[g.n];
     process.stdout.write(JSON.stringify({ systemMessage: `troca-conta: ${o}. Digite /troca-conta:troca-conta para o passo a passo (cerca de 2 minutos).` }));
-  } catch { /* silencioso de proposito */ }
+  } catch (e) { try { log(`ERRO lembrete: ${e.message}`); } catch { /* nunca atrapalha a sessao */ } }
 }
 
 function diagnosticar() {
@@ -707,10 +753,10 @@ try {
   else if (cmd === 'diagnosticar') diagnosticar();
   else if (cmd === 'guia') guia();
   else if (cmd === 'ensaio') ensaio();
-  else if (cmd === 'lembrete') lembrete();
+  else if (cmd === 'lembrete') lembrete(flags.includes('--turno'), flags.includes('--hook'));
   else if (cmd === 'config') configCmd(args[0], args[1]);
   else if (cmd === 'esquecer') esquecer(args[0]);
-  else console.log('uso: guia | salvar | sincronizar | status | trocar [email] [--dry] | trocar --hook | parou | ensaio | diagnosticar | esquecer <email> | config [chave valor] | lembrete');
+  else console.log('uso: guia | salvar | sincronizar | status | trocar [email] [--dry] | trocar --hook | parou | ensaio | diagnosticar | esquecer <email> | config [chave valor] | lembrete [--turno]');
 } catch (e) {
   log(`ERRO ${cmd}: ${e.message}`);
   console.error('erro: ' + e.message);

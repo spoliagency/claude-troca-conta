@@ -42,7 +42,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/trocar-conta.js\" lembrete",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/trocar-conta.js\" lembrete --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/trocar-conta.js\" lembrete --turno",
             "timeout": 10
           }
         ]
