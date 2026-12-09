@@ -123,7 +123,95 @@ test('lembrete: fala so quando o cadastro esta incompleto, e diz o que fazer', (
   w.logar('b@x.com', 'B'); w.run(['salvar']); assert.match(msg(), /troca ainda nao foi testada/);
   w.run(['ensaio']); assert.equal(msg(), '', 'pronto: totalmente calado');
   w.mudarSlot('a@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; });
-  assert.match(msg(), /a@x\.com precisa de \/login de novo/);
+  assert.match(msg(), /troca-conta DESLIGADA: a@x\.com precisa de \/login.*sessao para em vez de trocar/);
+});
+
+test('lembrete: conta sem login avisa tambem o modelo, pra ele repassar', (t) => {
+  const w = criarMundo(); t.after(w.limpar);
+  w.logar('a@x.com', 'A'); w.run(['salvar']); w.logar('b@x.com', 'B'); w.run(['salvar']); w.run(['ensaio']);
+  w.mudarSlot('a@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; });
+  const o = JSON.parse(w.run(['lembrete'], JSON.stringify({ session_id: 's1' })).stdout);
+  assert.equal(o.hookSpecificOutput.hookEventName, 'SessionStart');
+  assert.match(o.hookSpecificOutput.additionalContext, /Avise a usuaria.*DESLIGADA: a@x\.com/);
+});
+
+test('lembrete --turno: so conta sem login, 1x por sessao no intervalo, e cala depois do /login', (t) => {
+  const w = criarMundo(); t.after(w.limpar);
+  const turno = (sessao, env) => { const o = w.run(['lembrete', '--turno'], JSON.stringify({ session_id: sessao }), env); assert.equal(o.status, 0, o.stderr); return o.stdout ? JSON.parse(o.stdout) : null; };
+  w.logar('a@x.com', 'A');
+  assert.equal(turno('s1'), null, 'cadastro incompleto e assunto do inicio da sessao, nao de cada mensagem');
+  w.run(['salvar']); w.logar('b@x.com', 'B'); w.run(['salvar']); w.run(['ensaio']);
+  assert.equal(turno('s1'), null, 'tudo certo: calado');
+
+  w.mudarSlot('a@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; });
+  const o = turno('s1');
+  assert.match(o.systemMessage, /DESLIGADA: a@x\.com/);
+  assert.equal(o.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+  assert.equal(turno('s1'), null, 'mesma sessao dentro do intervalo: nao repete');
+  assert.ok(turno('s2'), 'outra sessao: avisa');
+  assert.ok(turno('s1', { TROCAR_LEMBRETE_MS: '1' }), 'passou o intervalo: avisa de novo');
+
+  // marca de revogada some sozinha com o /login novo: o sync do proprio lembrete apaga, sem alarme falso
+  w.mudarSlot('a@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() + 20 * 864e5; });
+  w.mudarEstado((e) => { e._revogadas = { 'a@x.com': [require('crypto').createHash('sha256').update('ref-A').digest('hex').slice(0, 16)] }; });
+  assert.ok(turno('s3'), 'revogada tambem avisa');
+  w.logar('a@x.com', 'A2');
+  assert.equal(turno('s4'), null, 'depois do /login: calado');
+  assert.equal(w.slot('a@x.com').claudeAiOauth.refreshToken, 'ref-A2');
+});
+
+test('lembrete: casos de borda da troca desligada (revisao)', (t) => {
+  const w = criarMundo(); t.after(w.limpar);
+  const turno = (entrada) => { const o = w.run(['lembrete', '--turno'], entrada); assert.equal(o.status, 0, o.stderr); return o.stdout ? JSON.parse(o.stdout) : null; };
+  w.logar('a@x.com', 'A'); w.run(['salvar']);
+  w.mudarSlot('a@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; });
+  w.logar('z@x.com', 'Z'); // ativa nao cadastrada, unica guardada morta
+  assert.equal(turno(JSON.stringify({ session_id: 's1' })), null, '1 conta so: nao e "troca desligada", e cadastro incompleto');
+  assert.doesNotMatch(w.run(['lembrete']).stdout, /DESLIGADA/);
+
+  w.logar('b@x.com', 'B'); w.run(['salvar']);
+  w.run(['config', 'lembrete', 'off']);
+  assert.ok(turno(JSON.stringify({ session_id: 's1' })), 'lembrete off nao cala o alarme de troca desligada');
+  assert.match(w.run(['lembrete']).stdout, /DESLIGADA/);
+
+  assert.ok(turno('nao e json'), 'sem session_id: avisa a 1a vez');
+  assert.equal(turno('nao e json'), null, 'sem session_id: nao repete a cada mensagem');
+});
+
+test('lembrete com 3 contas: uma sem login nao desliga a troca', (t) => {
+  const w = criarMundo(); t.after(w.limpar);
+  for (const [e, k] of [['a@x.com', 'A'], ['b@x.com', 'B'], ['c@x.com', 'C']]) { w.logar(e, k); w.run(['salvar']); } // ativa: C
+  w.mudarSlot('a@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; });
+  const inicio = w.run(['lembrete']).stdout;
+  assert.match(inicio, /a@x\.com precisa de \/login.*troca segue com as outras/);
+  assert.doesNotMatch(inicio, /DESLIGADA|so 1 conta/);
+  assert.equal(w.run(['lembrete', '--turno'], JSON.stringify({ session_id: 's1' })).stdout, '', 'sem alarme a cada mensagem');
+  w.run(['config', 'lembrete', 'off']);
+  assert.equal(w.run(['lembrete']).stdout, '', 'aviso comum respeita o lembrete off');
+
+  w.mudarSlot('b@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; });
+  assert.match(w.run(['lembrete']).stdout, /DESLIGADA/, 'sem nenhuma outra valida, ai sim');
+});
+
+test('lembrete rodado a mao nao le a entrada (nao trava esperando)', (t) => {
+  const w = criarMundo(); t.after(w.limpar);
+  w.logar('a@x.com', 'A');
+  const { spawn } = require('child_process');
+  // stdin aberto e nunca fechado (como o Git Bash): se o script lesse a entrada, nao sairia sozinho
+  return new Promise((res, rej) => {
+    const p = spawn('node', [path.join(__dirname, '..', 'scripts', 'trocar-conta.js'), 'lembrete'], { env: w.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const corta = setTimeout(() => { p.kill(); rej(new Error('lembrete travou esperando a entrada')); }, 8000);
+    p.on('exit', (code) => { clearTimeout(corta); try { assert.equal(code, 0); res(); } catch (e) { rej(e); } });
+  });
+});
+
+test('lembrete: lembrete.json nao vira conta guardada', (t) => {
+  const w = criarMundo(); t.after(w.limpar);
+  w.logar('a@x.com', 'A'); w.run(['salvar']); w.logar('b@x.com', 'B'); w.run(['salvar']); w.run(['ensaio']);
+  w.mudarSlot('a@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; });
+  w.run(['lembrete', '--turno'], JSON.stringify({ session_id: 's1' }));
+  assert.ok(fs.existsSync(path.join(w.contas, 'lembrete.json')));
+  assert.equal(w.run(['status']).stdout.split('\n').filter((l) => /@x\.com  /.test(l)).length, 2);
 });
 
 test('lembrete: config lembrete off cala, e erro interno nunca estoura a abertura da sessao', (t) => {
@@ -143,6 +231,8 @@ test('hooks.json: JSON valido, StopFailure acorda a sessao e todo script citado 
   const h = JSON.parse(fs.readFileSync(path.join(raiz, 'hooks', 'hooks.json'), 'utf8')).hooks;
   assert.equal(h.StopFailure[0].matcher, 'rate_limit'); assert.equal(h.StopFailure[0].hooks[0].asyncRewake, true);
   assert.ok(h.StopFailure[0].hooks[0].timeout > 5.5 * 3600, 'timeout maior que a espera maxima');
+  assert.match(h.UserPromptSubmit[0].hooks[0].command, /lembrete --turno$/);
+  assert.ok(!h.UserPromptSubmit[0].hooks[0].asyncRewake, 'aviso por mensagem e sincrono: nunca acorda a sessao');
   assert.equal(h.StopFailure[1].matcher, 'authentication_failed'); assert.equal(h.StopFailure[1].hooks[0].asyncRewake, true);
   assert.equal(h.SessionStart[0].matcher, 'startup|resume');
   const cmds = Object.values(h).flat().flatMap((g) => g.hooks.map((x) => x.command));

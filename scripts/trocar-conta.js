@@ -12,7 +12,8 @@
 //   salvar                     guarda a conta logada agora
 //   ensaio                     troca para cada outra conta e volta, conferindo (prova que funciona)
 //   status                     contas guardadas, a ativa e os limites
-//   lembrete                   aviso de inicio de sessao (hook SessionStart), mudo quando esta tudo certo
+//   lembrete [--turno]         aviso de inicio de sessao (hook SessionStart), mudo quando esta tudo certo;
+//                              --turno (hook UserPromptSubmit) so avisa conta sem login, 1x a cada 3h por sessao
 //   trocar [email] [--dry]     troca de conta agora (manual)
 //   trocar --hook              modo hook StopFailure: rate_limit (troca) e authentication_failed (login revogado)
 //   parou                      modo hook Stop: guarda o login renovado e trata o limite AVISADO antes de estourar
@@ -35,8 +36,9 @@ const P = caminhos();
 const log = criarLog(P.logf);
 
 const EXTRAS = ['trustedDeviceToken', 'trustedDeviceEnrolledAfterRefusalAtMs']; // pertencem a conta+dispositivo
-const FALLBACK_LIMITE_MS = 5 * 60 * 60 * 1000; // janela de 5h, quando o aviso nao traz a hora
+const FALLBACK_LIMITE_MS = 5 * 60 * 60 * 1000; // janela de 5h, quando o ERRO de limite nao traz a hora
 const ANTI_PINGPONG_MS = 60 * 1000;
+const TENTATIVA_MS = 30 * 60 * 1000; // aviso repetido nao acorda a mesma sessao de novo nesse intervalo
 const RETOMAR = 'Retome exatamente de onde parou, sem pedir confirmacao e sem repetir o que ja foi feito.';
 
 function lerOpcional(f) { try { return lerJson(f); } catch { return {}; } }
@@ -119,7 +121,7 @@ function sincronizar() {
 function contasGuardadas() {
   if (!fs.existsSync(P.dir)) return [];
   return fs.readdirSync(P.dir)
-    .filter((f) => f.endsWith('.json') && !['estado.json', 'config.json', 'sync.json'].includes(f))
+    .filter((f) => f.endsWith('.json') && !['estado.json', 'config.json', 'sync.json', 'lembrete.json'].includes(f))
     .map((f) => { try { return lerJson(path.join(P.dir, f)); } catch { return null; } })
     .filter((s) => s && s.email && s.claudeAiOauth)
     .sort((x, y) => x.email.localeCompare(y.email));
@@ -328,9 +330,13 @@ function trocarSemTrava({ hook, dry, para, entradaPronta }) {
   const naEspera = hook && recente && st._sessao !== entrada.session_id && st._ultima && st._ultima.motivo === 'volta-primeiro' && st._ultima.para === a.email;
 
   // Marca a conta que bateu no limite. Manual (sem --hook) nao marca: foi escolha dela.
+  // Aviso antecipado SEM hora tambem nao marca: a conta ainda nao falhou, e chutar 5h a deixava fora da troca muito
+  // depois de renovada. Se estiver mesmo no limite, o erro real traz a hora. Estimativa nunca apaga hora exata valida.
   if (hook && !naEspera) {
     const reset = lerReset(`${entrada.last_assistant_message || ''} ${entrada.error_details || ''}`);
-    st[a.email] = { limiteAte: (reset || new Date(agora + FALLBACK_LIMITE_MS)).toISOString(), horaExata: !!reset };
+    const temExata = limitada(st, a.email, agora) && st[a.email].horaExata;
+    if (reset) st[a.email] = { limiteAte: reset.toISOString(), horaExata: true };
+    else if (!entrada.antecipado && !temExata) st[a.email] = { limiteAte: new Date(agora + FALLBACK_LIMITE_MS).toISOString(), horaExata: false };
   }
 
   const guardadas = contasGuardadas();
@@ -352,6 +358,9 @@ function trocarSemTrava({ hook, dry, para, entradaPronta }) {
   }
 
   const alvo = outras.find((s) => !limitada(st, s.email, agora));
+
+  // Nenhuma outra livre e a atual sem marca (aviso sem hora, ou troca manual): nao ha pra onde ir nem hora a esperar.
+  if (!alvo && !limitada(st, a.email, agora)) return seguirNaAtual(a, outras, st, hook, entrada.session_id);
 
   if (!alvo) {
     // Todas no limite: a sessao fica na conta que renova PRIMEIRA (empate = a atual, trocar custa um refresh).
@@ -396,6 +405,23 @@ function trocarSemTrava({ hook, dry, para, entradaPronta }) {
   } else console.log(`${a.email} -> ${alvo.email}`);
 }
 
+// So houve aviso e as outras estao no limite: manda a sessao seguir na atual. Se ela estiver mesmo no limite, o erro
+// real traz a hora e cai no caminho normal (espera e retoma). Uma tentativa por sessao, pra aviso repetido nao virar laco.
+function seguirNaAtual(a, outras, st, hook, sessao) {
+  const volta = proximaVolta(st, outras.map((s) => s.email));
+  const msg = `a outra conta esta no limite ate ${hhmm(volta)}; fiquei em ${a.email}`;
+  if (!hook) { console.log(msg); return; }
+  log(msg);
+  const t = st._tentativa;
+  if (t && t.sessao === sessao && t.email === a.email && Date.now() - t.em < TENTATIVA_MS) {
+    avisar('Claude: perto do limite', `${msg}. Mande "continua" quando quiser seguir.`);
+    return;
+  }
+  st._tentativa = { email: a.email, sessao, em: Date.now() };
+  gravar(P.estado, st);
+  acordar(`[troca-conta] ${msg}. Sua ultima resposta parou cedo por causa do aviso de limite: continue nesta conta o que ficou pendente. ${RETOMAR}`);
+}
+
 // --- limite avisado ANTES de estourar ---------------------------------------------------------
 // Perto do limite o Claude Code injeta na conversa uma nota ("Usage limit reached; a short grace
 // allowance remains...", marcada usageLimitNote:"wrap_up") e o modelo encerra o turno por conta propria.
@@ -421,8 +447,9 @@ function lerFimDoArquivo(f) {
 }
 
 // Procura, de tras pra frente, a nota "wrap_up" do turno que acabou de terminar.
-// Devolve { uuid, ts, reset } ou null. `reset` vem da linha "continuing automatically at 1:40am" que o
-// cliente escreve logo depois do Stop (pode ainda nao estar la).
+// Devolve { uuid, ts, reset } ou null. `reset` vem da linha "continuing automatically at 1:40am" (ou "set to
+// continue automatically at", no Claude Code 2.1.334) que o cliente pode escrever depois do Stop, ou nao escrever.
+const RETOMADA_RE = /continu\w* automatically at ([^·"]+)/;
 function acharNotaDeLimite(transcript) {
   const linhas = lerFimDoArquivo(transcript);
   let reset = null;
@@ -430,8 +457,8 @@ function acharNotaDeLimite(transcript) {
     const l = linhas[i];
     if (!l) continue;
     if (!NOTA_RE.test(l)) {
-      if (reset === null && /continuing automatically at/.test(l)) {
-        try { const m = /continuing automatically at ([^·"]+)/.exec(JSON.parse(l).content || ''); if (m) reset = m[1].trim(); } catch { /* linha ilegivel: ignora */ }
+      if (reset === null && RETOMADA_RE.test(l)) {
+        try { const m = RETOMADA_RE.exec(JSON.parse(l).content || ''); if (m) reset = m[1].trim(); } catch { /* linha ilegivel: ignora */ }
       }
       if (/"origin":\{"kind":"human"\}/.test(l)) return null; // chegou na pergunta da pessoa sem achar nota: nao e deste turno
       continue;
@@ -455,7 +482,7 @@ function parou() {
   if (st._ultimaTroca && st._ultimaTroca > nota.ts) return; // a conta mudou depois da nota: a nota e da conta antiga
   if (Date.now() - nota.ts > NOTA_RECENTE_MS) return;
 
-  // A hora do reset aparece logo apos o Stop; espera um pouco por ela em vez de chutar 5h.
+  // A hora do reset, quando vem, aparece logo apos o Stop; espera um pouco por ela.
   const fim = Date.now() + ESPERA_AVISO_MS;
   while (!nota.reset && Date.now() < fim) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
@@ -464,7 +491,7 @@ function parou() {
 
   st._graceUuid = nota.uuid;
   gravar(P.estado, st);
-  log(`AVISO de limite antes de estourar (sessao ${entrada.session_id}); reset ${nota.reset || 'desconhecido, uso 5h'}`);
+  log(`AVISO de limite antes de estourar (sessao ${entrada.session_id}); reset ${nota.reset || 'desconhecido, nao marco a conta'}`);
   trocar({
     hook: true,
     entradaPronta: { error: 'rate_limit', session_id: entrada.session_id, antecipado: true, last_assistant_message: nota.reset ? `resets ${nota.reset}` : '' },
@@ -606,21 +633,68 @@ function ensaio() {
   console.log(`Conta ativa de novo: ${a.email}`);
 }
 
+// Conta guardada sem login (revogada ou vencida) desliga a troca em silencio: a sessao so descobre quando a
+// outra bate o limite e para. Por isso esse caso avisa tambem no meio da sessao (hook UserPromptSubmit), no
+// maximo uma vez a cada LEMBRETE_MS por sessao, e o aviso vai pro modelo repassar, nao so pra linha de sistema.
+const LEMBRETE_MS = Number(process.env.TROCAR_LEMBRETE_MS) || 3 * 36e5;
+const ARQ_LEMBRETE = path.join(P.dir, 'lembrete.json');
+// Sem session_id (entrada estranha) usa uma chave fixa: melhor avisar de 3 em 3h do que a cada mensagem.
+// Leitura-alteracao-gravacao sem trava: duas sessoes juntas podem perder a marca uma da outra e avisar de novo
+// antes das 3h. Aceito: o pior caso e um aviso a mais, nunca um a menos.
+const chaveSessao = (sessao) => sessao || '_sem_sessao';
+function lembreteVencido(sessao, agora) {
+  const v = lerOpcional(ARQ_LEMBRETE)[chaveSessao(sessao)];
+  return !v || agora - v >= LEMBRETE_MS;
+}
+function marcarLembrete(sessao, agora) {
+  sessao = chaveSessao(sessao);
+  const vistos = lerOpcional(ARQ_LEMBRETE);
+  for (const k of Object.keys(vistos)) if (agora - vistos[k] > 864e5) delete vistos[k]; // sessoes de ontem
+  vistos[sessao] = agora;
+  gravar(ARQ_LEMBRETE, vistos);
+}
+
 // Aviso curto no inicio da sessao enquanto o cadastro nao estiver completo. Silencioso quando esta tudo certo
-// e quando algo falha (um lembrete nunca pode atrapalhar a abertura da sessao).
-function lembrete() {
-  try { sincronizar(); } catch { /* idem */ }
+// e quando algo falha (um lembrete nunca pode atrapalhar a abertura da sessao nem o envio de uma mensagem).
+// --turno: modo UserPromptSubmit, so fala de conta sem login (o resto do cadastro fica pro inicio da sessao).
+// --hook: chamado pelo SessionStart (le o session_id da entrada). Rodado a mao, nunca le a entrada (nao trava).
+function lembrete(turno, hook) {
+  const entrada = turno || hook ? lerStdin() : {};
+  const agora = Date.now();
+  // Ja avisou esta sessao dentro do intervalo: sai antes de ler login e contas (isto roda a cada mensagem).
+  if (turno && !lembreteVencido(entrada.session_id, agora)) return;
+  try { sincronizar(); } catch { /* idem */ } // logo depois de um /login a marca de revogada some aqui, sem alarme falso
   try {
-    if (CFG.lembrete === false) return;
     const g = progresso();
     if (g.n === 5 || g.n === 1) return; // pronto, ou sem login legivel (quem usa chave de API nao deve ser incomodado)
-    const o = {
+    // Com 1 conta so, o problema e o cadastro (mensagem de baixo). "Desligada" so quando nao sobra outra conta com
+    // login pra onde trocar: com 3 ou mais, uma sem login nao desliga nada.
+    const semLogin = g.n === 3 && g.vencidas.length > 0 && g.lista.length >= 2;
+    const desligada = semLogin && !g.lista.some((s) => s.email !== g.a.email && !g.vencidas.includes(s));
+    if (turno && !desligada) return;
+    // "lembrete off" cala o lembrete de cadastro, nao o alarme de troca desligada: mudo e indistinguivel de quebrado.
+    if (!desligada && CFG.lembrete === false) return;
+
+    const evento = turno ? 'UserPromptSubmit' : 'SessionStart';
+    if (desligada) {
+      const nomes = g.vencidas.map((s) => s.email).join(', ');
+      const msg = `troca-conta DESLIGADA: ${nomes} precisa de /login (o login foi revogado ou venceu). Ate la, quando a conta ativa bater o limite a sessao para em vez de trocar. Resolve com /login em ${g.vencidas[0].email} (nunca /logout).`;
+      process.stdout.write(JSON.stringify({
+        systemMessage: msg,
+        hookSpecificOutput: { hookEventName: evento, additionalContext: `[troca-conta] Avise a usuaria em uma linha, no inicio da resposta: ${msg}` },
+      }));
+      // Depois de escrever: falha ao gravar a marca so faz o aviso repetir, nunca o cala.
+      // Rodado a mao nao marca: nao e sessao, e a marca "_sem_sessao" calaria o hook de verdade.
+      if (turno || hook) try { marcarLembrete(entrada.session_id, agora); } catch (e) { log(`ERRO gravando lembrete.json: ${e.message}`); }
+      return;
+    }
+    const o = semLogin ? `${g.vencidas.map((s) => s.email).join(', ')} precisa de /login (a troca segue com as outras)` : {
       2: 'nenhuma conta guardada ainda',
-      3: g.vencidas.length ? `${g.vencidas[0].email} precisa de /login de novo` : 'so 1 conta guardada',
+      3: 'so 1 conta guardada',
       4: 'a troca ainda nao foi testada',
     }[g.n];
     process.stdout.write(JSON.stringify({ systemMessage: `troca-conta: ${o}. Digite /troca-conta:troca-conta para o passo a passo (cerca de 2 minutos).` }));
-  } catch { /* silencioso de proposito */ }
+  } catch (e) { try { log(`ERRO lembrete: ${e.message}`); } catch { /* nunca atrapalha a sessao */ } }
 }
 
 function diagnosticar() {
@@ -707,10 +781,10 @@ try {
   else if (cmd === 'diagnosticar') diagnosticar();
   else if (cmd === 'guia') guia();
   else if (cmd === 'ensaio') ensaio();
-  else if (cmd === 'lembrete') lembrete();
+  else if (cmd === 'lembrete') lembrete(flags.includes('--turno'), flags.includes('--hook'));
   else if (cmd === 'config') configCmd(args[0], args[1]);
   else if (cmd === 'esquecer') esquecer(args[0]);
-  else console.log('uso: guia | salvar | sincronizar | status | trocar [email] [--dry] | trocar --hook | parou | ensaio | diagnosticar | esquecer <email> | config [chave valor] | lembrete');
+  else console.log('uso: guia | salvar | sincronizar | status | trocar [email] [--dry] | trocar --hook | parou | ensaio | diagnosticar | esquecer <email> | config [chave valor] | lembrete [--turno]');
 } catch (e) {
   log(`ERRO ${cmd}: ${e.message}`);
   console.error('erro: ' + e.message);

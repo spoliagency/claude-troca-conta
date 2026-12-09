@@ -51,18 +51,20 @@ const sse = ['message_start', 'content_block_start', 'content_block_delta', 'con
     fs.writeFileSync(path.join(CFG, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, numStartups: 9, oauthAccount: { emailAddress: email, accountUuid: 'u-' + email } }));
   };
 
+  const corpos = []; // o que o Claude Code mandou ao "modelo": prova de que o aviso chega ate ele
   const server = http.createServer((req, res) => {
-    req.resume();
+    let corpo = ''; req.on('data', (d) => { corpo += d; });
     req.on('end', () => {
+      if (req.url.startsWith('/v1/messages')) corpos.push(corpo);
       if (req.method === 'POST' && req.url.startsWith('/v1/messages') && !req.url.includes('count_tokens')) { res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(sse); }
       res.writeHead(404, { 'content-type': 'application/json' }); res.end('{}');
     });
   });
   await new Promise((k) => server.listen(0, '127.0.0.1', k));
   // spawn ASSINCRONO de proposito: o servidor falso roda neste mesmo processo, e spawnSync o travaria
-  const iniciar = () => new Promise((res) => {
+  const iniciar = (extra = {}) => new Promise((res) => {
     const p = spawn(CLAUDE, ['-p', 'oi', '--output-format', 'stream-json', '--verbose'], {
-      env: { ...env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}` }, cwd: WORK, shell: SHELL, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...env, ...extra, ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}` }, cwd: WORK, shell: SHELL, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let t = ''; p.stdout.on('data', (d) => { t += d; }); p.stderr.on('data', (d) => { t += d; });
     const corta = setTimeout(() => p.kill(), 60000);
@@ -96,6 +98,20 @@ const sse = ['message_start', 'content_block_start', 'content_block_delta', 'con
     assert.ok(!/"hook_name":"SessionStart:startup"[^}]*"output":"[^"]+"/.test(saida) || !/troca-conta/.test((saida.match(/"hook_name":"SessionStart:startup"[^\n]*/) || [''])[0]), 'o hook rodou e ficou mudo');
     assert.ok(/"result":"OK"|"text":"OK"/.test(saida), 'a sessao em si funcionou normalmente. Final da saida: ' + saida.slice(-700));
     ok('com tudo pronto o inicio da sessao fica em silencio');
+
+    // Conta guardada com login vencido: a troca esta desligada. O aviso aparece pra ela E chega ao modelo, no
+    // inicio da sessao e (com intervalo zerado) tambem pelo hook de cada mensagem.
+    const slotA = path.join(CFG, 'contas', 'a@teste.com.json');
+    const sA = JSON.parse(fs.readFileSync(slotA, 'utf8')); sA.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; fs.writeFileSync(slotA, JSON.stringify(sA));
+    corpos.length = 0;
+    saida = await iniciar({ TROCAR_LEMBRETE_MS: '1' });
+    assert.match(saida, /troca-conta DESLIGADA: a@teste\.com precisa de \/login/);
+    const pedido = corpos.join('\n');
+    assert.match(pedido, /Avise a usuaria em uma linha[^"]*DESLIGADA: a@teste\.com/, 'o aviso chega ao modelo');
+    const vezes = (pedido.match(/Avise a usuaria/g) || []).length;
+    console.log(`  (aviso no pedido ao modelo: ${vezes}x)`);
+    assert.ok(vezes >= 2, 'o hook de cada mensagem tambem avisou (inicio da sessao + UserPromptSubmit)');
+    ok('conta sem login: aviso de "troca desligada" aparece e chega ao modelo (inicio da sessao e por mensagem)');
   } finally {
     server.close();
     try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 80, retryDelay: 500 }); } catch { console.log('  (apague na mao: ' + base + ')'); }

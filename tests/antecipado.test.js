@@ -17,7 +17,8 @@ const resposta = (ts) => linha({ type: 'assistant', message: { role: 'assistant'
 const info = (ts, hora = '1:40am') => linha({ type: 'system', subtype: 'informational', content: `Usage limit reached · continuing automatically at ${hora} · esc to cancel`, timestamp: ts });
 
 const ha = (ms) => new Date(Date.now() - ms).toISOString();
-const SEM_ESPERA = { TROCAR_ESPERA_AVISO_MS: '0' };
+// O teto de espera impede que um erro de decisao segure o teste por horas em vez de falhar.
+const SEM_ESPERA = { TROCAR_ESPERA_AVISO_MS: '0', TROCAR_MAX_ESPERA_MS: '1000' };
 
 function mundo() {
   const w = criarMundo();
@@ -50,12 +51,80 @@ test('a hora do reset sai da linha "continuing automatically at"', (t) => {
   assert.equal(volta.getHours(), 23); assert.equal(volta.getMinutes(), 59);
 });
 
-test('sem a linha de reset, usa a estimativa de 5h e segue trocando', (t) => {
+test('a hora tambem sai da frase nova "set to continue automatically at"', (t) => {
   const w = mundo(); t.after(w.limpar);
-  w.escrever([humano(ha(60000)), nota(ha(30000)), resposta(ha(20000))]);
+  const novo = linha({ type: 'system', subtype: 'informational', content: 'Usage limit reached · set to continue automatically at 11:59pm', timestamp: ha(19000) });
+  w.escrever([humano(ha(60000)), nota(ha(30000)), resposta(ha(20000)), novo]);
+  w.parou();
+  const m = w.estado()['b@x.com'];
+  assert.equal(m.horaExata, true);
+  const volta = new Date(m.limiteAte);
+  assert.equal(volta.getHours(), 23); assert.equal(volta.getMinutes(), 59);
+});
+
+const semHora = (uuid) => [humano(ha(60000)), nota(ha(30000), uuid), resposta(ha(20000))];
+const emTresDias = () => new Date(Date.now() + 3 * 864e5).toISOString();
+
+test('aviso sem hora: troca a conta, mas nao inventa um bloqueio pra que avisou', (t) => {
+  const w = mundo(); t.after(w.limpar);
+  w.escrever(semHora('n1'));
   const r = w.parou();
   assert.equal(r.status, 2, r.stderr);
-  assert.equal(w.estado()['b@x.com'].horaExata, false);
+  assert.equal(w.quem(), 'a@x.com');
+  assert.ok(!w.estado()['b@x.com'], 'sem hora conhecida a conta nao fica marcada');
+});
+
+test('depois de um aviso sem hora, o limite real da outra conta volta pra primeira', (t) => {
+  const w = mundo(); t.after(w.limpar);
+  w.escrever(semHora('n1'));
+  w.parou(); // B -> A
+  const r = w.hook("You've hit your limit · resets in 3 days", 's1'); // A bate o limite de verdade
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(w.quem(), 'b@x.com');
+  assert.doesNotMatch(w.log(), /todas as contas no limite/);
+});
+
+test('aviso sem hora nao apaga a hora exata que a conta ja tinha', (t) => {
+  const w = mundo(); t.after(w.limpar);
+  const exata = emTresDias();
+  w.run(['trocar']); w.run(['trocar']); // cria o estado.json e volta pra B
+  w.mudarEstado((e) => { delete e._ultimaTroca; e['b@x.com'] = { limiteAte: exata, horaExata: true }; });
+  w.escrever(semHora('n1'));
+  w.parou();
+  assert.deepEqual(w.estado()['b@x.com'], { limiteAte: exata, horaExata: true });
+  assert.equal(w.quem(), 'a@x.com');
+});
+
+test('aviso sem hora com a outra no limite: fica na atual e manda continuar; repetido, nao entra em laco', (t) => {
+  const w = mundo(); t.after(w.limpar);
+  w.run(['trocar']); w.run(['trocar']);
+  w.mudarEstado((e) => { delete e._ultimaTroca; e['a@x.com'] = { limiteAte: emTresDias(), horaExata: true }; });
+  w.escrever(semHora('n1'));
+  const r = w.parou();
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /fiquei em b@x\.com.*continue nesta.*Retome/s);
+  assert.equal(w.quem(), 'b@x.com');
+  assert.ok(!w.estado()['b@x.com']);
+
+  w.escrever(semHora('n2')); // o aviso volta no turno seguinte
+  const r2 = w.parou();
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(r2.stderr, '');
+  assert.equal(w.quem(), 'b@x.com');
+
+  w.escrever(semHora('n3'));
+  assert.equal(w.parou(SEM_ESPERA, 's2').status, 2, 'outra sessao tem a propria tentativa');
+});
+
+test('seguindo na atual, o erro real traz a hora e cai no caminho normal', (t) => {
+  const w = mundo(); t.after(w.limpar);
+  w.run(['trocar']); w.run(['trocar']);
+  w.mudarEstado((e) => { delete e._ultimaTroca; e['a@x.com'] = { limiteAte: new Date(Date.now() + 2000).toISOString(), horaExata: true }; });
+  w.escrever(semHora('n1'));
+  w.parou();
+  const r = w.hook("You've hit your limit · resets in 3 days", 's1', { TROCAR_POLL_MS: '100', TROCAR_MARGEM_MS: '0' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(w.quem(), 'a@x.com');
 });
 
 test('espera a linha de reset aparecer logo apos o Stop', async (t) => {
