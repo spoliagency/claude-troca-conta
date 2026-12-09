@@ -178,6 +178,21 @@ test('lembrete: casos de borda da troca desligada (revisao)', (t) => {
   assert.equal(turno('nao e json'), null, 'sem session_id: nao repete a cada mensagem');
 });
 
+test('lembrete com 3 contas: uma sem login nao desliga a troca', (t) => {
+  const w = criarMundo(); t.after(w.limpar);
+  for (const [e, k] of [['a@x.com', 'A'], ['b@x.com', 'B'], ['c@x.com', 'C']]) { w.logar(e, k); w.run(['salvar']); } // ativa: C
+  w.mudarSlot('a@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; });
+  const inicio = w.run(['lembrete']).stdout;
+  assert.match(inicio, /a@x\.com precisa de \/login.*troca segue com as outras/);
+  assert.doesNotMatch(inicio, /DESLIGADA|so 1 conta/);
+  assert.equal(w.run(['lembrete', '--turno'], JSON.stringify({ session_id: 's1' })).stdout, '', 'sem alarme a cada mensagem');
+  w.run(['config', 'lembrete', 'off']);
+  assert.equal(w.run(['lembrete']).stdout, '', 'aviso comum respeita o lembrete off');
+
+  w.mudarSlot('b@x.com', (s) => { s.claudeAiOauth.refreshTokenExpiresAt = Date.now() - 1; });
+  assert.match(w.run(['lembrete']).stdout, /DESLIGADA/, 'sem nenhuma outra valida, ai sim');
+});
+
 test('lembrete rodado a mao nao le a entrada (nao trava esperando)', (t) => {
   const w = criarMundo(); t.after(w.limpar);
   w.logar('a@x.com', 'A');

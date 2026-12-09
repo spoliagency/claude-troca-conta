@@ -120,7 +120,11 @@ Cada troca gera um aviso do sistema e uma linha em `~/.claude/contas/trocas.log`
 ## Limites conhecidos
 
 - Testado com o Claude Code **2.1.303** (hooks `StopFailure` e `asyncRewake`). Versoes sem eles nao funcionam.
-- Aviso de limite **sem horario** (ex.: limite semanal): estima 5h e tenta de novo; se passar de `maxEsperaHoras`, so avisa.
+- **Erro** de limite sem horario (ex.: limite semanal): estima 5h e tenta de novo; se passar de `maxEsperaHoras`, so
+  avisa. A estimativa nunca substitui uma hora exata ja conhecida.
+- **Aviso antecipado** sem horario (o comum): troca de conta, mas nao marca a que avisou como bloqueada; se ela estiver
+  mesmo no limite, o erro real traz a hora. Com a outra no limite, a sessao segue na atual (uma tentativa por sessao a
+  cada 30 min).
 - O Claude Code tem um recurso nativo, **"Automatic continue"** (`/rate-limit-options`), que retoma a mesma sessao
   no reset da conta antiga. Nao foi possivel provocar isso no teste automatizado (e do modo interativo). Se gerar
   retomada duplicada, desligue por la.
@@ -130,7 +134,8 @@ Cada troca gera um aviso do sistema e uma linha em `~/.claude/contas/trocas.log`
   de uma sessao real, mas a nota do E2E e gravada por um injetor de teste, nao pelo cliente: se uma versao nova do
   Claude Code mudar o nome do campo, o aviso deixa de ser detectado e volta ao comportamento antigo (troca so
   quando o limite estoura de verdade). Fica registrado em `trocas.log` como `AVISO de limite antes de estourar`.
-  Ainda nao provado: interacao com o "Automatic continue" nativo, que tambem mostra `continuing automatically at ...`.
+  Ainda nao provado: interacao com o "Automatic continue" nativo, que tambem mostra `continuing automatically at ...`
+  (`set to continue automatically at ...` no 2.1.334). Trocar de conta cancela a continuacao nativa das outras sessoes.
 - O modo interativo (TUI) nao foi coberto pelo E2E automatico (usa `claude -p` em sessao longa). O mecanismo de
   acordar e o de ler o login novo sao os mesmos, mas a primeira troca real vale conferir olhando.
 - O assistente guiado e testado onde e deterministico: `guia`, `ensaio`, `lembrete`, o hook de inicio de sessao e

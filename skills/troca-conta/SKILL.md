@@ -97,7 +97,8 @@ Se algo nao fechar, o script le de volta, compara e restaura o login anterior; o
 ## Avisos que vale dar
 
 - O Claude Code pode demorar alguns segundos para notar o login novo depois de uma troca.
-- Se a conta nova tambem estiver no limite e o aviso nao trouxer a hora, o script estima 5h e tenta de novo depois.
+- Se a conta nova tambem estiver no limite e o erro nao trouxer a hora, o script estima 5h e tenta de novo depois.
+  O aviso antecipado sem hora nao bloqueia conta nenhuma.
 - O recurso nativo "Automatic continue" do Claude Code (`/rate-limit-options`) pode retomar a mesma sessao no reset da
   conta antiga. Se gerar retomada duplicada, desligue por la.
 - Trocar de conta para contornar limite pode ir contra os termos do plano. Use com contas proprias.

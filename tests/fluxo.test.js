@@ -133,6 +133,26 @@ test('quatro esperas acordando NO MESMO INSTANTE (5 rodadas): exatamente uma aco
   }
 });
 
+test('erro de limite sem hora nao troca uma hora exata por estimativa', (t) => {
+  const w = duasContas(); t.after(w.limpar);
+  const exata = new Date(Date.now() + 3 * 864e5).toISOString();
+  w.run(['trocar']); w.run(['trocar']); // cria o estado.json e volta pra B
+  w.mudarEstado((e) => { delete e._ultimaTroca; e['b@x.com'] = { limiteAte: exata, horaExata: true }; });
+  assert.equal(w.quem(), 'b@x.com');
+  w.hook("You've hit your limit", 's1');
+  assert.deepEqual(w.estado()['b@x.com'], { limiteAte: exata, horaExata: true });
+});
+
+test('troca manual com a outra no limite e a atual livre: explica e fica, sem quebrar', (t) => {
+  const w = duasContas(); t.after(w.limpar);
+  w.run(['trocar']); w.run(['trocar']);
+  w.mudarEstado((e) => { e['a@x.com'] = { limiteAte: new Date(Date.now() + 3600e3).toISOString(), horaExata: true }; });
+  const r = w.run(['trocar']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /no limite.*fiquei em b@x\.com/s);
+  assert.equal(w.quem(), 'b@x.com');
+});
+
 test('tres contas: pula a que esta no limite e escolhe a livre', (t) => {
   const w = criarMundo(); t.after(w.limpar);
   for (const [e, k] of [['a@x.com', 'A'], ['b@x.com', 'B'], ['c@x.com', 'C']]) { w.logar(e, k); w.run(['salvar']); } // ativa: C

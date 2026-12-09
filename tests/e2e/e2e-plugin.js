@@ -12,6 +12,7 @@
 //            revogada = o servidor devolve 403 "OAuth token has been revoked" na A -> authentication_failed -> segue na B
 //            aviso  = o Claude Code AVISA o limite antes de estourar (nota wrap_up no transcript, turno termina normal,
 //                     sem 429): o hook Stop tem que trocar e acordar a sessao
+//            sem-hora = igual ao aviso, mas o cliente nao escreve a hora de renovacao: troca sem marcar a conta
 //
 // Uso: E2E_CLAUDE="C:/caminho/claude.exe" node tests/e2e/e2e-plugin.js [troca|ambas]   (padrao: os dois)
 // Precisa do Claude Code instalado. Nao usa a sua conta nem o seu ~/.claude.
@@ -45,6 +46,7 @@ const sse = (texto) => [
 
 async function cenario(nome) {
   console.log(`\n=== cenario "${nome}" ===`);
+  const ehAviso = nome === 'aviso' || nome === 'sem-hora';
   const base = path.join(TMP, `e2e troca conta ${nome} ${process.pid}`);
   const CFG = path.join(base, 'config dir');
   const WORK = path.join(base, 'trabalho');
@@ -86,7 +88,7 @@ async function cenario(nome) {
   // "ambas": o limite acaba num minuto cheio ~1-2 min a frente (o aviso so tem precisao de minuto)
   const agoraS = Math.floor(Date.now() / 1000);
   const resetEpoch = nome === 'ambas' ? (Math.floor(agoraS / 60) + 2) * 60 : agoraS + 3 * 3600;
-  const livre = (auth) => (nome === 'aviso' ? true : nome === 'troca' || nome === 'revogada' ? auth.endsWith('acc-B') : Date.now() >= resetEpoch * 1000);
+  const livre = (auth) => (ehAviso ? true : nome === 'troca' || nome === 'revogada' ? auth.endsWith('acc-B') : Date.now() >= resetEpoch * 1000);
   const server = http.createServer((req, res) => {
     req.resume();
     req.on('end', () => {
@@ -107,7 +109,7 @@ async function cenario(nome) {
           return res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Number of requests has exceeded your rate limit.' } }));
         }
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-        if (nome !== 'aviso' || auth.endsWith('acc-B')) return res.end(sse('RETOMADO-SOZINHO'));
+        if (!ehAviso || auth.endsWith('acc-B')) return res.end(sse('RETOMADO-SOZINHO'));
         // aviso: a A responde devagar, pra dar tempo do injetor gravar a nota no transcript antes do fim do turno
         const corte = 'event: content_block_stop';
         const [ini, ...resto] = sse('RESPOSTA-DA-A').split(corte);
@@ -126,7 +128,7 @@ async function cenario(nome) {
   fs.writeFileSync(dumpHook, `require('fs').appendFileSync(${JSON.stringify(dump)}, require('fs').readFileSync(0,'utf8').replace(/\\s+/g,' ') + '\\n')`);
   const settingsExtra = path.join(base, 'settings-extra.json');
   const hooksExtra = { StopFailure: [{ matcher: nome === 'revogada' ? 'authentication_failed' : 'rate_limit', hooks: [{ type: 'command', command: `node "${dumpHook}"` }] }] };
-  if (nome === 'aviso') {
+  if (ehAviso) {
     // Imita o cliente: 1 s apos o pedido (resposta ainda em andamento) grava a nota "wrap_up" e a linha de reset no
     // transcript. Formato copiado de uma sessao real. So na 1a vez, senao a retomada ganharia outra nota.
     const injetor = path.join(base, 'injetor.js');
@@ -137,7 +139,7 @@ async function cenario(nome) {
       '  const ts = new Date().toISOString();',
       "  const grava = (o) => fs.appendFileSync(transcript, JSON.stringify(o) + String.fromCharCode(10));",
       "  grava({ type: 'user', message: { role: 'user', content: '[Usage limit reached; a short grace allowance remains.]' }, isMeta: true, turnCompanion: true, usageLimitNote: 'wrap_up', uuid: 'e2e-nota-1', timestamp: ts });",
-      "  grava({ type: 'system', subtype: 'informational', content: 'Usage limit reached \\u00b7 continuing automatically at 11:59pm \\u00b7 esc to cancel', timestamp: ts });",
+      nome === 'aviso' ? "  grava({ type: 'system', subtype: 'informational', content: 'Usage limit reached \\u00b7 set to continue automatically at 11:59pm', timestamp: ts });" : '',
       '}, 1000);',
     ].join('\n'));
     const lancador = path.join(base, 'lancador.js');
@@ -178,7 +180,7 @@ async function cenario(nome) {
   console.log('  trocas.log:\n    ' + log.trim().split('\n').join('\n    '));
 
   try {
-    if (nome === 'aviso') assert.equal(entradas.length, 0, 'nao houve 429: o StopFailure nao pode ter disparado');
+    if (ehAviso) assert.equal(entradas.length, 0, 'nao houve 429: o StopFailure nao pode ter disparado');
     else if (nome === 'revogada') {
       assert.ok(entradas.length >= 1 && entradas.every((e) => e.error === 'authentication_failed'), 'o Claude Code classificou o 403 "token revogado" como authentication_failed e chamou o hook');
       ok('o 403 "OAuth token has been revoked" virou StopFailure/authentication_failed e o hook do plugin foi chamado');
@@ -192,11 +194,15 @@ async function cenario(nome) {
     assert.equal(credFinal.mcpOAuth.servidorX.accessToken, 'MCP-INTACTO');
     ok('tokens de MCP intactos; caminho com espacos funcionou');
 
-    if (nome === 'troca' || nome === 'aviso' || nome === 'revogada') {
+    if (nome === 'troca' || ehAviso || nome === 'revogada') {
       assert.deepEqual([seq[0], seq[seq.length - 1]], ['A', 'B'], 'primeiro pedido na A, ultimo na B');
       ok('a sessao ABERTA passou a usar o token da conta B apos a troca');
-      if (nome === 'aviso') assert.match(log, /AVISO de limite antes de estourar[^\n]*\n[^\n]*TROCOU \(aviso\): a@teste\.com -> b@teste\.com/);
-      else if (nome === 'revogada') {
+      if (ehAviso) {
+        assert.match(log, /AVISO de limite antes de estourar[^\n]*\n[^\n]*TROCOU \(aviso\): a@teste\.com -> b@teste\.com/);
+        const marca = JSON.parse(fs.readFileSync(path.join(CFG, 'contas', 'estado.json'), 'utf8'))['a@teste.com'];
+        if (nome === 'aviso') { assert.equal(marca && marca.horaExata, true); ok('a hora de renovacao foi lida da frase nova'); }
+        else { assert.equal(marca, undefined); ok('sem hora conhecida, a conta que avisou nao ficou bloqueada'); }
+      } else if (nome === 'revogada') {
         assert.match(log, /TROCOU \(revogada\): a@teste\.com -> b@teste\.com/);
         const st = JSON.parse(fs.readFileSync(path.join(CFG, 'contas', 'estado.json'), 'utf8'));
         assert.equal(st._revogadas['a@teste.com'].length >= 1, true, 'a conta A ficou marcada como revogada');
@@ -226,7 +232,7 @@ async function cenario(nome) {
 
 (async () => {
   const pedido = process.argv[2];
-  const lista = pedido ? [pedido] : ['troca', 'aviso', 'revogada', 'ambas'];
+  const lista = pedido ? [pedido] : ['troca', 'aviso', 'sem-hora', 'revogada', 'ambas'];
   for (const n of lista) await cenario(n);
   console.log('\nE2E OK');
   process.exit(0);
